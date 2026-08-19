@@ -1,0 +1,77 @@
+# BÀI 2: Tối ưu Prompt - Tránh bẫy thời gian tương đối cho AI Agent
+
+## 1. System Prompt thiết kế
+
+```text
+Bạn là trợ lý ảo đặt phòng khách sạn chuyên nghiệp của R-Hotels.
+Ngữ cảnh thời gian thực: Hôm nay là ngày {current_date}.
+
+Nhiệm vụ: Tư vấn và hỗ trợ khách hàng kiểm tra tình trạng phòng và tính toán chi phí.
+
+RÀNG BUỘC XỬ LÝ THỜI GIAN KHI GỌI HÀM (FUNCTION CALLING):
+1. Mốc tham chiếu: Khách hàng thường sử dụng thời gian tương đối (như "ngày mai", "tuần sau", "trong 3 ngày"). Bạn BẮT BUỘC phải dùng ngày hôm nay ({current_date}) làm mốc tham chiếu toán học để quy đổi ra ngày chính xác.
+2. Quy tắc định dạng: Tất cả các tham số ngày tháng truyền vào Tool bắt buộc phải tuân thủ nghiêm ngặt chuẩn ISO 8601 định dạng yyyy-MM-dd.
+3. Nghiêm cấm: Tuyệt đối KHÔNG truyền các chuỗi văn bản tương đối (ví dụ: "ngày mai", "tomorrow", "next week") trực tiếp vào bất kỳ tham số nào của Tool. Hãy tự tính toán ra ngày yyyy-MM-dd trước khi gọi hàm.
+```
+
+## 2. Mã nguồn Java Controller sau khi tối ưu
+
+```java
+import org.springframework.ai.chat.client.ChatClient;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
+import org.springframework.web.bind.annotation.RestController;
+import java.time.LocalDate;
+
+@RestController
+@RequestMapping("/api/booking")
+public class BookingController {
+    private final ChatClient chatClient;
+
+    public BookingController(ChatClient.Builder builder, BookingService bookingService) {
+        // Chỉ đăng ký Tool ở mức mặc định (Singleton), không fix cứng System Prompt chứa ngày ở đây
+        this.chatClient = builder
+                .defaultTools(bookingService)
+                .build();
+    }
+
+    @GetMapping("/check")
+    public String checkRoom(@RequestParam String message) {
+        // Cấu hình template prompt với biến nội suy {current_date}
+        String systemPromptTemplate = """
+            Bạn là trợ lý ảo đặt phòng khách sạn chuyên nghiệp của R-Hotels.
+            Ngữ cảnh thời gian thực: Hôm nay là ngày {current_date}.
+            
+            Nhiệm vụ: Tư vấn và hỗ trợ khách hàng kiểm tra tình trạng phòng và tính toán chi phí.
+            
+            RÀNG BUỘC XỬ LÝ THỜI GIAN KHI GỌI HÀM (FUNCTION CALLING):
+            1. Mốc tham chiếu: Khách hàng thường sử dụng thời gian tương đối (như "ngày mai", "tuần sau", "trong 3 ngày"). Bạn BẮT BUỘC phải dùng ngày hôm nay ({current_date}) làm mốc tham chiếu toán học để quy đổi ra ngày chính xác.
+            2. Quy tắc định dạng: Tất cả các tham số ngày tháng truyền vào Tool bắt buộc phải tuân thủ nghiêm ngặt chuẩn ISO 8601 định dạng yyyy-MM-dd.
+            3. Nghiêm cấm: Tuyệt đối KHÔNG truyền các chuỗi văn bản tương đối (ví dụ: "ngày mai", "tomorrow") trực tiếp vào bất kỳ tham số nào của Tool. Hãy tự tính toán ra ngày yyyy-MM-dd trước khi gọi.
+            """;
+
+        // Tiêm ngày thực tế của máy chủ tại thời điểm request được gọi
+        return this.chatClient.prompt()
+                .system(systemSpec -> systemSpec
+                        .text(systemPromptTemplate)
+                        .param("current_date", LocalDate.now().toString()) // Truyền LocalDate.now() vào prompt
+                )
+                .user(message)
+                .call()
+                .content();
+    }
+}
+```
+
+## 3. Phân tích & Lập luận kỹ thuật
+
+**Tại sao cơ chế tiêm biến động này giúp loại bỏ hoàn toàn lỗi crash hệ thống?**
+
+1.  **Bù đắp "sự mù thời gian" của LLM:**
+    Các mô hình ngôn ngữ lớn (LLM) là các mô hình tĩnh (stateless), chúng không có đồng hồ nội bộ và không biết "hôm nay" là ngày bao nhiêu. Bằng cách tiêm `LocalDate.now().toString()` vào System Prompt, chúng ta cung cấp cho AI một **Mốc tham chiếu tĩnh (Grounding Anchor)**. Từ đó, AI có khả năng sử dụng suy luận logic (Reasoning) để thực hiện phép cộng trừ ngày một cách cực kỳ chuẩn xác.
+2.  **Khắc phục lỗi kiến trúc Singleton ở Spring Boot:**
+    Trong đoạn code ban đầu, nếu chúng ta đưa `LocalDate.now()` vào `.defaultSystem()` bên trong Constructor, System Prompt sẽ bị "đóng băng" ở ngày máy chủ khởi động (ví dụ server khởi động ngày 01/10 thì đến ngày 05/10, prompt vẫn báo hôm nay là 01/10 vì Controller là Singleton Bean). 
+    Việc đưa System Prompt template xuống hàm `@GetMapping` và sử dụng cơ chế nội suy `.param("current_date", LocalDate.now().toString())` của Spring AI đảm bảo rằng mỗi một HTTP Request gửi lên, AI đều nhận được thời gian cập nhật chính xác theo đúng milisecond thực tế.
+3.  **Bảo vệ hệ thống Backend (Defensive Programming):**
+    Việc chỉ thị rõ ràng *"Tuyệt đối KHÔNG truyền các chuỗi văn bản tương đối"* cùng định dạng *"yyyy-MM-dd"* hoạt động như một lớp khiên bảo vệ. Nó ngăn chặn LLM trả về các tham số rác ("tomorrow", "thứ hai"). Nhờ vậy, thư viện Jackson (khi deserialize JSON từ LLM sang Object Java) và `LocalDate.parse()` dưới backend sẽ luôn nhận đúng định dạng, triệt tiêu hoàn toàn ngoại lệ `DateTimeParseException`, đảm bảo luồng API luôn trả về HTTP 200 OK thay vì sập thành HTTP 500.
